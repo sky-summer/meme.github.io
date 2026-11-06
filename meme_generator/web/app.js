@@ -22,8 +22,9 @@
     file: $('file'),
     dropTitle: $('dropTitle'),
     dropSub: $('dropSub'),
-    qq: $('qq'),
+    qqRows: $('qqRows'),
     qqBtn: $('qqBtn'),
+    qqHint: $('qqHint'),
     qqTip: $('qqTip'),
     thumbs: $('thumbs'),
     textField: $('textField'),
@@ -52,6 +53,7 @@
     selected: null,
     params: null,
     images: [],
+    qqs: [],
     texts: [],
     result: null,
     busy: false,
@@ -220,6 +222,96 @@
     return p.max_texts < 0 ? MAX_TEXT_SLOTS : Math.min(p.max_texts, MAX_TEXT_SLOTS);
   }
 
+  /* 图片位是“按位置”提交的：数组下标 = 模板图片位序号，空位用 null 占位 */
+  function imageCount() {
+    return state.images.reduce((n, file) => (file ? n + 1 : n), 0);
+  }
+
+  function updateDropTitle() {
+    const count = imageCount();
+    el.drop.classList.toggle('loaded', count > 0);
+    el.dropTitle.textContent = count ? `已选 ${count} 张，点击更换` : '点击或拖入图片';
+  }
+
+  /* 模板需要几个图片位，就生成几个 QQ 输入框，一行对应一张图 */
+  let qqEls = [];
+
+  function buildQQRows(slots) {
+    state.qqs = Array.from({ length: slots }, (_, i) => state.qqs[i] || '');
+    const frag = document.createDocumentFragment();
+    const inputs = [];
+    for (let i = 0; i < slots; i++) {
+      const row = document.createElement('div');
+      row.className = 'qq-row';
+      if (slots > 1) {
+        const label = document.createElement('span');
+        label.className = 'qq-slot';
+        label.textContent = `第 ${i + 1} 张`;
+        row.appendChild(label);
+      }
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.id = `qq-${i}`;
+      input.inputMode = 'numeric';
+      input.maxLength = 12;
+      input.autocomplete = 'off';
+      input.value = state.qqs[i];
+      input.placeholder =
+        slots > 1 ? `QQ 号（填给第 ${i + 1} 张图片）` : 'QQ 号，可当图片用';
+      input.setAttribute('aria-label', slots > 1 ? `第 ${i + 1} 张图片的 QQ 号` : 'QQ 号');
+      input.title = '填 QQ 号即可把头像当作这一张图片；多行时每行填一个号';
+      input.addEventListener('input', () => {
+        state.qqs[i] = input.value;
+        if (!el.qqTip.classList.contains('bad')) setQQTip('');
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          useOneAvatar(i);
+        }
+      });
+      input.addEventListener('paste', (e) => {
+        const text = (e.clipboardData || window.clipboardData).getData('text') || '';
+        if (fillQQByPaste(text, i, slots)) e.preventDefault();
+      });
+      row.appendChild(input);
+      inputs.push(input);
+      frag.appendChild(row);
+    }
+    qqEls = inputs;
+    el.qqRows.replaceChildren(frag);
+    el.qqBtn.textContent = '取头像';
+    el.qqBtn.disabled = false;
+    el.qqHint.textContent = slots > 1 ? `共 ${slots} 个图片位，每行填一个 QQ 号` : '填 QQ 号后点「取头像」';
+    setQQTip('');
+  }
+
+  /* 粘贴一长串 QQ 号时按顺序铺到后续图片位 */
+  function fillQQByPaste(text, index, slots) {
+    const parts = String(text || '')
+      .split(/[\s,，、]+/)
+      .filter(Boolean);
+    if (parts.length <= 1) return false;
+    const take = Math.min(parts.length, slots - index);
+    for (let k = 0; k < take; k++) {
+      const input = qqEls[index + k];
+      if (!input) break;
+      input.value = parts[k];
+      state.qqs[index + k] = parts[k];
+    }
+    const skipped = parts.length - take;
+    setQQTip(`已填入 ${take} 个 QQ 号${skipped > 0 ? `（超出图片位的 ${skipped} 个已忽略）` : ''}`);
+    return true;
+  }
+
+  function setSlotImage(index, file) {
+    const slots = maxImagesOf(state.params);
+    if (!slots || index >= slots) return false;
+    while (state.images.length < index) state.images.push(null);
+    state.images[index] = file;
+    return true;
+  }
+
   function buildForm(info) {
     const p = info.params_type || {};
     const slots = maxImagesOf(p);
@@ -235,9 +327,11 @@
     if (slots) {
       el.imageHint.textContent =
         (minImages ? `必填 ${minImages} 张` : '可选') + (p.max_images < 0 ? '，可多张' : slots > 1 ? `，最多 ${slots} 张` : '');
-      el.dropTitle.textContent = state.images.length ? `已选 ${state.images.length} 张，点击更换` : '点击或拖入图片';
+      updateDropTitle();
       el.dropSub.textContent = slots > 1 ? `需要 ${minImages}~${slots} 张图片` : p.max_images < 0 ? '可上传多张' : '需要 1 张图片';
     }
+    /* QQ 输入框数量与图片位一一对应 */
+    buildQQRows(slots);
 
     /* 文字区 */
     el.textField.hidden = texts === 0;
@@ -291,12 +385,13 @@
   }
 
   function renderThumbs() {
-    if (!state.images.length) {
+    if (!imageCount()) {
       el.thumbs.replaceChildren();
       return;
     }
     const frag = document.createDocumentFragment();
     state.images.forEach((file, i) => {
+      if (!file) return;
       const box = document.createElement('div');
       box.className = 'thumb';
       const img = document.createElement('img');
@@ -310,7 +405,7 @@
       del.title = '移除';
       del.addEventListener('click', () => {
         state.images.splice(i, 1);
-        el.dropTitle.textContent = state.images.length ? `已选 ${state.images.length} 张，点击更换` : '点击或拖入图片';
+        updateDropTitle();
         renderThumbs();
         syncReady();
       });
@@ -328,7 +423,8 @@
     }
     const minImages = Math.min(p.min_images || 0, maxImagesOf(p));
     const minTexts = Math.min(p.min_texts || 0, maxTextsOf(p));
-    const imagesOk = state.images.length >= minImages && state.images.length <= Math.max(maxImagesOf(p), minImages);
+    const count = imageCount();
+    const imagesOk = count >= minImages && count <= Math.max(maxImagesOf(p), minImages);
     const textsOk = Array.from({ length: minTexts }).every((_, i) => (state.texts[i] || '').trim());
     el.render.disabled = !(imagesOk && textsOk);
     if (!imagesOk) el.hint.textContent = `这个模板需要至少 ${minImages} 张图片`;
@@ -494,7 +590,10 @@
     const key = state.selected;
     const p = state.params || {};
     const fd = new FormData();
-    state.images.slice(0, maxImagesOf(p)).forEach((file) => fd.append('images', file, file.name));
+    state.images
+      .slice(0, maxImagesOf(p))
+      .filter(Boolean)
+      .forEach((file) => fd.append('images', file, file.name));
     const textCount = maxTextsOf(p);
     const minTexts = Math.min(p.min_texts || 0, textCount);
     const vals = Array.from({ length: textCount }, (_, i) => (state.texts[i] || '').trim());
@@ -635,10 +734,14 @@
     if (!slots) return;
     const next = Array.from(fileList || []).filter((f) => f.type.startsWith('image/'));
     if (!next.length) return;
-    const room = slots - state.images.length;
-    state.images = state.images.concat(next.slice(0, Math.max(room, 0)));
-    el.drop.classList.toggle('loaded', state.images.length > 0);
-    el.dropTitle.textContent = state.images.length ? `已选 ${state.images.length} 张，点击更换` : '点击或拖入图片';
+    /* 先补空位再往后追加，保证缩略图顺序和图片位顺序一致 */
+    for (const file of next) {
+      if (state.images.length >= slots) break;
+      const hole = state.images.findIndex((v) => !v);
+      if (hole >= 0) state.images[hole] = file;
+      else state.images.push(file);
+    }
+    updateDropTitle();
     renderThumbs();
     syncReady();
   }
@@ -675,21 +778,77 @@
     return null;
   }
 
-  async function useQQAvatar() {
-    const raw = el.qq.value.trim();
-    if (!raw) {
-      setQQTip('先输入 QQ 号，多个号用逗号 / 空格分隔', true);
-      el.qq.focus();
+  /* 把头像 blob 包成 File，和手动上传的图片一起提交 */
+  function fileFromQQ(qq, blob) {
+    const type = blob.type || 'image/jpeg';
+    const ext = type.includes('png')
+      ? 'png'
+      : type.includes('webp')
+        ? 'webp'
+        : type.includes('gif')
+          ? 'gif'
+          : 'jpg';
+    return new File([blob], `qq-${qq}.${ext}`, { type });
+  }
+
+  function setQQBusy(busy) {
+    el.qqBtn.disabled = busy;
+    el.qqBtn.textContent = busy ? '获取中…' : '取头像';
+  }
+
+  /* 取到头像后写进对应图片位，位置和模板占位一一对应 */
+  async function fetchAvatarInto(index, qq) {
+    const blob = await fetchQQAvatar(qq);
+    if (!blob) return false;
+    return setSlotImage(index, fileFromQQ(qq, blob));
+  }
+
+  function reportQQ(ok, failed) {
+    const where = ok.map((i) => `第 ${i + 1} 张`).join('、');
+    if (ok.length && !failed.length) setQQTip(`已填入 ${where} 的头像`);
+    else if (ok.length) setQQTip(`已填入 ${where} 的头像；QQ ${failed.join('、')} 获取失败`, true);
+    else setQQTip(`头像获取失败：QQ ${failed.join('、')}`, true);
+  }
+
+  /* 只取某一个图片位的头像：输入框回车时触发 */
+  async function useOneAvatar(index) {
+    const slots = maxImagesOf(state.params);
+    if (!slots) {
+      setQQTip('当前模板不需要图片，换个模板再用头像', true);
       return;
     }
-    const list = raw.split(/[\s,，、]+/).filter(Boolean);
-    const bad = list.find((qq) => !QQ_RE.test(qq));
-    if (bad) {
-      setQQTip(`「${bad}」不是有效 QQ 号（5~12 位数字）`, true);
-      el.qq.focus();
+    const input = qqEls[index];
+    if (!input) return;
+    const qq = input.value.trim();
+    if (!qq) {
+      setQQTip(`先填第 ${index + 1} 张要用的 QQ 号`, true);
+      input.focus();
       return;
     }
-    /* 模板信息可能还没回来，先等一次再判断这个模板要不要图片 */
+    if (!QQ_RE.test(qq)) {
+      setQQTip(`第 ${index + 1} 张的「${qq}」不是有效 QQ 号（5~12 位数字）`, true);
+      input.focus();
+      return;
+    }
+    setQQBusy(true);
+    setQQTip(`正在获取第 ${index + 1} 张的头像（QQ ${qq}）…`);
+    const done = await fetchAvatarInto(index, qq).catch(() => false);
+    setQQBusy(false);
+    if (!done) {
+      setQQTip(`QQ ${qq} 的头像获取失败`, true);
+      return;
+    }
+    updateDropTitle();
+    renderThumbs();
+    syncReady();
+    setQQTip(`第 ${index + 1} 张已填入 QQ ${qq} 的头像`);
+    const next = qqEls[index + 1];
+    if (next && !next.value.trim()) next.focus();
+  }
+
+  /* 一次把所有已填的 QQ 号取成头像，按行填进对应图片位 */
+  async function useQQAvatars() {
+    /* 模板信息可能还没回来，先等一次再判断这个模板要几张图片 */
     if (!state.params && state.selected) {
       try {
         const info = await loadInfo(state.selected);
@@ -705,61 +864,49 @@
       return;
     }
 
-    /* 最多填满当前模板的图片位，多出来的号直接忽略 */
-    const wanted = list.slice(0, slots);
-    const skipped = list.length - wanted.length;
+    const list = [];
+    for (let i = 0; i < slots; i++) {
+      const input = qqEls[i];
+      const qq = input ? input.value.trim() : '';
+      if (!qq) continue;
+      if (!QQ_RE.test(qq)) {
+        setQQTip(`第 ${i + 1} 张的「${qq}」不是有效 QQ 号（5~12 位数字）`, true);
+        input.focus();
+        return;
+      }
+      list.push({ index: i, qq });
+    }
+    if (!list.length) {
+      setQQTip('先在图片位里填 QQ 号，再点「取头像」', true);
+      if (qqEls[0]) qqEls[0].focus();
+      return;
+    }
 
-    el.qqBtn.disabled = true;
-    el.qqBtn.textContent = '获取中…';
+    setQQBusy(true);
     const ok = [];
     const failed = [];
-    for (let i = 0; i < wanted.length; i++) {
-      const qq = wanted[i];
+    for (let i = 0; i < list.length; i++) {
+      const { index, qq } = list[i];
       setQQTip(
-        wanted.length > 1
-          ? `正在获取第 ${i + 1}/${wanted.length} 个头像（QQ ${qq}）…`
+        list.length > 1
+          ? `正在获取第 ${i + 1}/${list.length} 个头像（QQ ${qq} → 第 ${index + 1} 张）…`
           : `正在获取 QQ ${qq} 的头像…`
       );
-      try {
-        const blob = await fetchQQAvatar(qq);
-        if (!blob) throw new Error('empty');
-        const type = blob.type || 'image/jpeg';
-        const ext = type.includes('png')
-          ? 'png'
-          : type.includes('webp')
-            ? 'webp'
-            : type.includes('gif')
-              ? 'gif'
-              : 'jpg';
-        /* 槽位满了就顶掉最早的一张，保证新头像一定进得去 */
-        if (state.images.length >= slots) {
-          state.images = state.images.slice(state.images.length - slots + 1);
-        }
-        addFiles([new File([blob], `qq-${qq}.${ext}`, { type })]);
-        ok.push(qq);
-      } catch {
+      const done = await fetchAvatarInto(index, qq).catch(() => false);
+      if (done) {
+        ok.push(index);
+        updateDropTitle();
+        renderThumbs();
+      } else {
         failed.push(qq);
       }
     }
-    el.qqBtn.disabled = false;
-    el.qqBtn.textContent = '取头像';
-
-    const extra = skipped > 0 ? `（超出图片位的 ${skipped} 个已忽略）` : '';
-    if (ok.length && !failed.length) setQQTip(`已填入 ${ok.join('、')} 的头像${extra}`);
-    else if (ok.length) setQQTip(`已填入 ${ok.join('、')} 的头像；${failed.join('、')} 获取失败${extra}`, true);
-    else setQQTip(`头像获取失败：${failed.join('、')}`, true);
+    setQQBusy(false);
+    syncReady();
+    reportQQ(ok, failed);
   }
 
-  el.qqBtn.addEventListener('click', useQQAvatar);
-  el.qq.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      useQQAvatar();
-    }
-  });
-  el.qq.addEventListener('input', () => {
-    if (!el.qqTip.classList.contains('bad')) setQQTip('');
-  });
+  el.qqBtn.addEventListener('click', useQQAvatars);
 
   el.render.addEventListener('click', generate);
   el.sheet.addEventListener('click', renderSheet);
@@ -778,6 +925,7 @@
 
   el.reset.addEventListener('click', () => {
     state.images = [];
+    state.qqs = [];
     state.texts = [];
     el.args.value = '';
     el.file.value = '';
@@ -790,6 +938,8 @@
       state.params = cached.params_type;
       buildForm(cached);
       el.hint.textContent = '已重置，重新填写内容后再生成';
+    } else {
+      buildQQRows(maxImagesOf(state.params));
     }
   });
 
@@ -800,6 +950,9 @@
     state.params = null;
     state.texts = [];
     state.images = [];
+    state.qqs = [];
+    qqEls = [];
+    el.qqRows.replaceChildren();
     el.thumbs.replaceChildren();
     el.textRows.replaceChildren();
     el.textField.hidden = true;

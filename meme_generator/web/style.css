@@ -308,10 +308,28 @@ textarea::placeholder {
 }
 
 /* ---------------- QQ 头像 ---------------- */
+.qq-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.qq-rows:empty {
+  display: none;
+}
+
 .qq-row {
   display: flex;
   gap: 8px;
   align-items: center;
+}
+
+.qq-slot {
+  flex: none;
+  width: 46px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .qq-row input {
@@ -320,7 +338,13 @@ textarea::placeholder {
   font-variant-numeric: tabular-nums;
 }
 
-.qq-row .btn {
+.qq-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.qq-actions .btn {
   flex: none;
   padding: 9px 14px;
   white-space: nowrap;
