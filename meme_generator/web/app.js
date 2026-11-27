@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  const CACHE_KEY = 'meme-studio:info:v1';
+  const CACHE_KEY = 'meme-studio:info:v2';
   /* 与 meme_generator 服务同源，接口直接走真实路径（/memes/*、/meme/version） */
   const API_BASE = '';
   const MAX_IMAGE_SLOTS = 4;
@@ -53,6 +53,7 @@
     selected: null,
     params: null,
     images: [],
+    pending: [],
     qqs: [],
     texts: [],
     result: null,
@@ -115,7 +116,8 @@
 
   function loadInfo(key) {
     const cached = state.info.get(key);
-    if (cached) return Promise.resolve(cached);
+    /* 只有本次会话从接口拿到的完整信息（带 params_type）才复用；纯关键词缓存不算 */
+    if (cached && cached.params_type) return Promise.resolve(cached);
     if (inflight.has(key)) return inflight.get(key);
     const task = fetch(apiUrl(`/memes/${encodeURIComponent(key)}/info`), { cache: 'no-store' })
       .then((res) => {
@@ -138,7 +140,8 @@
     persistTimer = setTimeout(() => {
       const out = {};
       state.info.forEach((info, key) => {
-        if (info && info.params_type) out[key] = { keywords: info.keywords || [], p: info.params_type };
+        /* 只缓存关键词；模板参数必须每次实时取，否则改了后端参数页面也不会变 */
+        if (info && info.keywords) out[key] = { keywords: info.keywords };
       });
       try {
         localStorage.setItem(CACHE_KEY, JSON.stringify(out));
@@ -153,7 +156,8 @@
       const raw = localStorage.getItem(CACHE_KEY);
       if (!raw) return;
       Object.entries(JSON.parse(raw)).forEach(([key, v]) => {
-        state.info.set(key, { key, keywords: v.keywords || [], params_type: v.p, cached: true });
+        /* 恢复出来的只有关键词，params_type 留空，等实时接口回来再填充 */
+        state.info.set(key, { key, keywords: v.keywords || [] });
       });
     } catch {
       /* 忽略损坏的缓存 */
@@ -319,7 +323,8 @@
     const minImages = Math.max(0, Math.min(p.min_images || 0, slots));
     const minTexts = Math.max(0, Math.min(p.min_texts || 0, texts));
 
-    state.images = state.images.slice(0, Math.max(slots, 1));
+    /* 图片位固定为 slots 个，空位用 null 占位，保证下标与模板图片位一致 */
+    state.images = Array.from({ length: slots }, (_, i) => state.images[i] || null);
     state.texts = Array.from({ length: texts }, (_, i) => state.texts[i] || '');
 
     /* 图片区 */
@@ -371,6 +376,11 @@
 
     renderThumbs();
     syncReady();
+
+    /* 参数回来之前收到的图片，现在补进正式槽位 */
+    const pending = state.pending;
+    state.pending = [];
+    if (pending.length) addFiles(pending);
   }
 
   function defaultArgs(props) {
@@ -404,7 +414,7 @@
       del.textContent = '×';
       del.title = '移除';
       del.addEventListener('click', () => {
-        state.images.splice(i, 1);
+        state.images[i] = null;
         updateDropTitle();
         renderThumbs();
         syncReady();
@@ -589,9 +599,20 @@
     if (!state.selected || state.busy) return;
     const key = state.selected;
     const p = state.params || {};
+    /* 发送前先自查一遍图片数量，避免把无效请求发给后端 */
+    const slots = maxImagesOf(p);
+    const minImages = Math.min(p.min_images || 0, slots);
+    const picked = imageCount();
+    if (picked < minImages || picked > slots) {
+      el.hint.textContent =
+        minImages === slots
+          ? `这个模板需要 ${slots} 张图片，当前已选 ${picked} 张`
+          : `这个模板需要 ${minImages}~${slots} 张图片，当前已选 ${picked} 张`;
+      return;
+    }
     const fd = new FormData();
     state.images
-      .slice(0, maxImagesOf(p))
+      .slice(0, slots)
       .filter(Boolean)
       .forEach((file) => fd.append('images', file, file.name));
     const textCount = maxTextsOf(p);
@@ -636,7 +657,9 @@
         throw new Error(detail);
       }
       showResult(await res.blob(), key);
-      doneMsg = '生成成功，可下载或继续调整参数';
+      doneMsg = picked
+        ? `生成成功，已使用 ${picked} 张图片`
+        : '生成成功（没有选择图片，输出的是原始动画）';
     } catch (err) {
       clearResult();
       const msg = String(err && err.message ? err.message : err);
@@ -727,23 +750,81 @@
       el.drop.classList.remove('dragover');
     })
   );
-  el.drop.addEventListener('drop', (e) => addFiles(e.dataTransfer && e.dataTransfer.files));
+  el.drop.addEventListener('drop', (e) => addFiles(filesFromTransfer(e.dataTransfer)));
+
+  /* 从网页/聊窗拖进来的往往只有 items 没有 files，这里统一取一遍 */
+  function filesFromTransfer(dt) {
+    if (!dt) return [];
+    if (dt.files && dt.files.length) return Array.from(dt.files);
+    const out = [];
+    for (const item of Array.from(dt.items || [])) {
+      if (item.kind !== 'file') continue;
+      const file = item.getAsFile();
+      if (file) out.push(file);
+    }
+    return out;
+  }
+
+  /* 支持直接 Ctrl+V 粘贴截图 */
+  document.addEventListener('paste', (e) => {
+    const data = e.clipboardData;
+    if (!data || !state.selected) return;
+    const files = [];
+    for (const item of Array.from(data.items || [])) {
+      if (item.kind !== 'file') continue;
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+    if (!files.length) return;
+    e.preventDefault();
+    addFiles(files);
+  });
+
+  const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
+
+  /* 有的来源（文件管理器拖拽等）拿不到 MIME，退化成按扩展名判断 */
+  function isImageFile(file) {
+    if (!file) return false;
+    if (file.type && file.type.startsWith('image/')) return true;
+    return IMAGE_EXT_RE.test(file.name || '');
+  }
 
   function addFiles(fileList) {
+    const list = Array.from(fileList || []);
+    if (!list.length) return;
+    const images = list.filter(isImageFile);
+    /* 模板参数还没回来时先暂存，等 buildForm 完成后再补进正式槽位 */
+    if (!state.params) {
+      state.pending = state.pending.concat(images);
+      if (state.pending.length) {
+        el.hint.textContent = `已收到 ${state.pending.length} 张图片，正在等待模板参数…`;
+      }
+      return;
+    }
     const slots = maxImagesOf(state.params);
-    if (!slots) return;
-    const next = Array.from(fileList || []).filter((f) => f.type.startsWith('image/'));
-    if (!next.length) return;
+    if (!slots) {
+      el.hint.textContent = '这个模板不需要图片';
+      return;
+    }
+    if (!images.length) {
+      el.hint.textContent = '拖入的不是图片，请选择 png / jpg / gif 等格式';
+      return;
+    }
     /* 先补空位再往后追加，保证缩略图顺序和图片位顺序一致 */
-    for (const file of next) {
-      if (state.images.length >= slots) break;
+    while (state.images.length < slots) state.images.push(null);
+    let added = 0;
+    for (const file of images) {
       const hole = state.images.findIndex((v) => !v);
-      if (hole >= 0) state.images[hole] = file;
-      else state.images.push(file);
+      if (hole < 0) break;
+      state.images[hole] = file;
+      added += 1;
     }
     updateDropTitle();
     renderThumbs();
     syncReady();
+    el.hint.textContent = added
+      ? `已添加 ${added} 张图片（共 ${imageCount()} / ${slots}）`
+      : `这个模板最多 ${slots} 张图片，已满，请先移除一张`;
   }
 
   /* ---------------- QQ 头像 ---------------- */
